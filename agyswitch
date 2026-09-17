@@ -1,0 +1,635 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+IFS=$'\n\t'
+umask 077
+
+: "${HOME:?HOME 未设置}"
+
+readonly CONFIG_DIR="${AGY_CONFIG_DIR:-$HOME/.gemini/antigravity-cli}"
+readonly STORE_DIR="${AGY_ACCOUNTS_DIR:-$HOME/.agy-accounts}"
+readonly CURRENT_FILE="$STORE_DIR/.current"
+readonly LOCK_FILE="$STORE_DIR/.lock"
+readonly AGY_COMMAND="${AGY_COMMAND:-agy}"
+readonly AGY_KILL_COMMAND="${AGY_KILL_COMMAND:-kill}"
+
+# These are the account-specific files used by the Linux agy installation.
+# Shared history/skills directories are deliberately not listed here.
+readonly -a PRIVATE_ITEMS=(
+  installation_id
+  user_settings.pb
+  mcp_config.json
+  settings.json
+  settings.local.json
+  cli.log
+  updater
+  antigravity_state.pbtxt
+  jetski_state.pbtxt
+  antigravity-oauth-token
+)
+
+LOCK_FD=""
+SWITCH_MUTATION_STARTED=0
+SWITCH_BACKUP_DIR=""
+SWITCH_STAGE_DIR=""
+SWITCH_CONFIG_EXISTED=0
+SWITCH_OLD_CURRENT_PRESENT=0
+SWITCH_OLD_CURRENT=""
+SWITCH_KEEP_BACKUP=0
+SAVE_ACTIVE=0
+SAVE_DESTINATION=""
+SAVE_STAGE=""
+SAVE_OLD_DESTINATION=""
+SAVE_OLD_MOVED=0
+SAVE_NEW_INSTALLED=0
+
+usage() {
+  cat <<'EOF'
+用法:
+  agys save <账号>                  保存当前 agy 登录状态
+  agys <账号>                       切换账号
+  agys list                         列出可切换账号和切换提示
+  agys killall                      终止所有 agy 进程
+  agys current                      查看当前账号
+  agys run <账号> [--] [参数]        切换账号并启动 agy
+
+  switch <账号> 仍可作为兼容写法；完整命令名 agyswitch 也继续支持。
+
+首次使用:
+  1. 退出所有 agy 进程。
+  2. 在 ~/.gemini/antigravity-cli 中完成一个账号登录。
+  3. 执行 agys save personal。
+  4. 完成另一个账号登录后执行 agys save work。
+
+环境变量:
+  AGY_CONFIG_DIR    覆盖 agy 配置目录
+  AGY_ACCOUNTS_DIR  覆盖账号保存目录
+  AGY_COMMAND       覆盖 run 启动的 agy 可执行文件
+  AGY_KILL_COMMAND  覆盖 killall 使用的 kill 命令（主要用于测试）
+EOF
+}
+
+die() {
+  printf '错误: %s\n' "$*" >&2
+  exit 1
+}
+
+valid_account_name() {
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+}
+
+require_account_name() {
+  local name="$1"
+  valid_account_name "$name" || die "账号名只能包含字母、数字、点、下划线和短横线，且不能以符号开头: $name"
+}
+
+path_exists() {
+  [[ -e "$1" || -L "$1" ]]
+}
+
+profile_path() {
+  printf '%s/%s\n' "$STORE_DIR" "$1"
+}
+
+profile_exists() {
+  local path
+  path="$(profile_path "$1")"
+  [[ -d "$path" && ! -L "$path" ]]
+}
+
+require_profile() {
+  local name="$1"
+  local path
+
+  profile_exists "$name" || die "账号不存在: $name"
+  path="$(profile_path "$name")"
+  [[ -f "$path/antigravity-oauth-token" && -s "$path/antigravity-oauth-token" ]] ||
+    die "账号快照缺少 OAuth token: $name"
+}
+
+ensure_store() {
+  mkdir -p -- "$STORE_DIR" || die "无法创建账号目录: $STORE_DIR"
+  chmod 700 -- "$STORE_DIR" || die "无法设置账号目录权限: $STORE_DIR"
+}
+
+ensure_config_dir() {
+  if path_exists "$CONFIG_DIR"; then
+    [[ -d "$CONFIG_DIR" && ! -L "$CONFIG_DIR" ]] || die "agy 配置路径不是普通目录: $CONFIG_DIR"
+  else
+    mkdir -p -- "$CONFIG_DIR" || die "无法创建 agy 配置目录: $CONFIG_DIR"
+  fi
+}
+
+acquire_lock() {
+  ensure_store
+  command -v flock >/dev/null 2>&1 || die "系统缺少 flock，无法安全切换"
+  exec {LOCK_FD}>"$LOCK_FILE" || die "无法打开锁文件: $LOCK_FILE"
+  flock -x "$LOCK_FD" || die "无法获取账号切换锁"
+}
+
+release_lock() {
+  if [[ -n "$LOCK_FD" ]]; then
+    flock -u "$LOCK_FD" || true
+    eval "exec ${LOCK_FD}>&-" || true
+    LOCK_FD=""
+  fi
+}
+
+agy_process_pids() {
+  local process_list line pid comm args
+
+  if ! process_list="$(ps -eo pid=,comm=,args= 2>/dev/null)"; then
+    return 1
+  fi
+
+  while IFS= read -r line; do
+    [[ -n "${line//[[:space:]]/}" ]] || continue
+    pid=""
+    comm=""
+    args=""
+    IFS=$' \t' read -r pid comm args <<< "$line" || true
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    [[ "$pid" == "$$" || "$pid" == "$PPID" ]] && continue
+
+    # Match the executable name only. Searching arbitrary arguments for the
+    # word `agy` could terminate unrelated commands that happen to mention it.
+    if [[ "$comm" == "agy" ]]; then
+      printf '%s\n' "$pid"
+    fi
+  done <<< "$process_list"
+}
+
+assert_agy_stopped() {
+  local pids pid
+
+  if ! pids="$(agy_process_pids)"; then
+    die "无法检测运行中的 agy，拒绝执行账号操作"
+  fi
+  while IFS= read -r pid; do
+    [[ -n "$pid" ]] || continue
+    die "检测到正在运行的 agy (PID $pid)，请先执行：agys killall，确认所有 agy 进程已退出后再切换"
+  done <<< "$pids"
+}
+
+killall_command() {
+  local pids pid count=0 attempt
+
+  if ! pids="$(agy_process_pids)"; then
+    die "无法检测运行中的 agy，拒绝执行 killall"
+  fi
+  if [[ -z "$pids" ]]; then
+    printf '没有正在运行的 agy 进程\n'
+    return 0
+  fi
+
+  printf '检测到 agy 进程，正在终止...\n'
+  while IFS= read -r pid; do
+    [[ -n "$pid" ]] || continue
+    if ! "$AGY_KILL_COMMAND" -TERM "$pid"; then
+      die "无法终止 agy 进程 (PID $pid)，请手动执行：kill $pid"
+    fi
+    count=$((count + 1))
+  done <<< "$pids"
+
+  for attempt in {1..20}; do
+    if ! pids="$(agy_process_pids)"; then
+      die "无法确认 agy 进程是否已退出"
+    fi
+    if [[ -z "$pids" ]]; then
+      printf '已终止 %d 个 agy 进程\n' "$count"
+      return 0
+    fi
+    sleep 0.1
+  done
+
+  printf '仍有 agy 进程未退出，发送 SIGKILL...\n' >&2
+  while IFS= read -r pid; do
+    [[ -n "$pid" ]] || continue
+    if ! "$AGY_KILL_COMMAND" -KILL "$pid"; then
+      die "无法强制终止 agy 进程 (PID $pid)，请手动执行：kill -9 $pid"
+    fi
+  done <<< "$pids"
+
+  if ! pids="$(agy_process_pids)"; then
+    die "无法确认 agy 进程是否已退出"
+  fi
+  [[ -z "$pids" ]] || die "仍有 agy 进程未退出，请手动执行：kill -9 $pids"
+  printf '已终止 %d 个 agy 进程\n' "$count"
+}
+
+copy_item() {
+  local source="$1"
+  local destination="$2"
+
+  if path_exists "$source"; then
+    cp -a -- "$source" "$destination" || return 1
+  fi
+}
+
+remove_path() {
+  if path_exists "$1"; then
+    rm -rf -- "$1"
+  fi
+}
+
+copy_private_items() {
+  local source_root="$1"
+  local destination_root="$2"
+  local item
+
+  [[ -d "$source_root" ]] || return 0
+  mkdir -p -- "$destination_root" || return 1
+
+  for item in "${PRIVATE_ITEMS[@]}"; do
+    copy_item "$source_root/$item" "$destination_root/$item" || return 1
+  done
+}
+
+secure_profile_permissions() {
+  local profile="$1"
+  chmod 700 -- "$profile" || return 1
+  if [[ -f "$profile/antigravity-oauth-token" ]]; then
+    chmod 600 -- "$profile/antigravity-oauth-token" || return 1
+  fi
+}
+
+save_profile() {
+  local name="$1"
+  local destination stage old_destination
+
+  require_account_name "$name"
+  [[ -d "$CONFIG_DIR" ]] || die "agy 配置目录不存在，请先初始化并登录: $CONFIG_DIR"
+  [[ -f "$CONFIG_DIR/antigravity-oauth-token" && -s "$CONFIG_DIR/antigravity-oauth-token" ]] ||
+    die "当前 agy 配置缺少 OAuth token，请先完成登录并设置 GEMINI_FORCE_FILE_STORAGE=true"
+  ensure_store
+
+  destination="$(profile_path "$name")"
+  if path_exists "$destination" && [[ ! -d "$destination" || -L "$destination" ]]; then
+    die "账号目标不是普通目录: $destination"
+  fi
+
+  stage="$(mktemp -d -- "$STORE_DIR/.${name}.save.XXXXXX")" || die "无法创建保存临时目录"
+  SAVE_ACTIVE=1
+  SAVE_DESTINATION="$destination"
+  SAVE_STAGE="$stage"
+  SAVE_OLD_DESTINATION=""
+  SAVE_OLD_MOVED=0
+  SAVE_NEW_INSTALLED=0
+  chmod 700 -- "$stage" || { rm -rf -- "$stage"; die "无法设置保存临时目录权限"; }
+
+  if ! copy_private_items "$CONFIG_DIR" "$stage"; then
+    rm -rf -- "$stage"
+    SAVE_ACTIVE=0
+    SAVE_STAGE=""
+    die "保存账号失败: $name"
+  fi
+
+  old_destination=""
+  if path_exists "$destination"; then
+    old_destination="$destination.old.$$"
+    while path_exists "$old_destination"; do
+      old_destination="$destination.old.$$.$RANDOM"
+    done
+    SAVE_OLD_DESTINATION="$old_destination"
+    SAVE_OLD_MOVED=1
+    if ! mv -- "$destination" "$old_destination"; then
+      rm -rf -- "$stage"
+      SAVE_ACTIVE=0
+      SAVE_STAGE=""
+      SAVE_OLD_MOVED=0
+      die "无法替换旧账号快照: $name"
+    fi
+  fi
+
+  if ! mv -- "$stage" "$destination"; then
+    die "无法写入账号快照: $name"
+  fi
+  SAVE_STAGE=""
+  SAVE_NEW_INSTALLED=1
+
+  if ! secure_profile_permissions "$destination"; then
+    die "无法设置账号快照权限: $name"
+  fi
+
+  # The new snapshot is now valid. From this point on, keep it even if
+  # best-effort cleanup of the hidden old snapshot is interrupted.
+  SAVE_ACTIVE=0
+  SAVE_NEW_INSTALLED=0
+  SAVE_OLD_MOVED=0
+
+  if [[ -n "$old_destination" ]]; then
+    rm -rf -- "$old_destination" ||
+      printf '警告: 旧账号快照未能清理: %s\n' "$old_destination" >&2
+  fi
+}
+
+read_current_name() {
+  local name=""
+  [[ -f "$CURRENT_FILE" ]] || return 1
+  IFS= read -r name < "$CURRENT_FILE" || true
+  valid_account_name "$name" || die "当前账号记录损坏: $CURRENT_FILE"
+  printf '%s\n' "$name"
+}
+
+write_current_name() {
+  local name="$1"
+  local stage
+
+  require_account_name "$name"
+  ensure_store
+  stage="$(mktemp -- "$STORE_DIR/.current.XXXXXX")" || die "无法创建当前账号临时文件"
+  if ! printf '%s\n' "$name" > "$stage"; then
+    rm -f -- "$stage"
+    die "无法写入当前账号记录"
+  fi
+  chmod 600 -- "$stage" || { rm -f -- "$stage"; die "无法设置当前账号记录权限"; }
+  if ! mv -f -- "$stage" "$CURRENT_FILE"; then
+    rm -f -- "$stage"
+    die "无法更新当前账号记录"
+  fi
+}
+
+stage_profile() {
+  local name="$1"
+  local source stage
+
+  source="$(profile_path "$name")"
+  stage="$(mktemp -d -- "$STORE_DIR/.${name}.switch.XXXXXX")" || die "无法创建切换临时目录"
+  chmod 700 -- "$stage" || { rm -rf -- "$stage"; die "无法设置切换临时目录权限"; }
+  if ! copy_private_items "$source" "$stage"; then
+    rm -rf -- "$stage"
+    die "无法读取账号快照: $name"
+  fi
+  printf '%s\n' "$stage"
+}
+
+capture_current_marker() {
+  local current
+  SWITCH_OLD_CURRENT_PRESENT=0
+  SWITCH_OLD_CURRENT=""
+  if current="$(read_current_name 2>/dev/null)"; then
+    SWITCH_OLD_CURRENT_PRESENT=1
+    SWITCH_OLD_CURRENT="$current"
+  fi
+}
+
+restore_current_marker() {
+  if (( SWITCH_OLD_CURRENT_PRESENT == 1 )); then
+    write_current_name "$SWITCH_OLD_CURRENT"
+  else
+    rm -f -- "$CURRENT_FILE"
+  fi
+}
+
+restore_live_state() {
+  local item
+
+  mkdir -p -- "$CONFIG_DIR" || return 1
+  for item in "${PRIVATE_ITEMS[@]}"; do
+    remove_path "$CONFIG_DIR/$item" || return 1
+    if path_exists "$SWITCH_BACKUP_DIR/$item"; then
+      copy_item "$SWITCH_BACKUP_DIR/$item" "$CONFIG_DIR/$item" || return 1
+    fi
+  done
+}
+
+cleanup_switch_files() {
+  if [[ -n "$SWITCH_STAGE_DIR" ]]; then
+    rm -rf -- "$SWITCH_STAGE_DIR" || true
+    SWITCH_STAGE_DIR=""
+  fi
+  if [[ -n "$SWITCH_BACKUP_DIR" && "$SWITCH_KEEP_BACKUP" == 0 ]]; then
+    rm -rf -- "$SWITCH_BACKUP_DIR" || true
+    SWITCH_BACKUP_DIR=""
+  fi
+}
+
+cleanup_save_state() {
+  local restored=1
+
+  (( SAVE_ACTIVE == 1 )) || return 0
+
+  if (( SAVE_OLD_MOVED == 1 )) && path_exists "$SAVE_OLD_DESTINATION"; then
+    remove_path "$SAVE_DESTINATION" || restored=0
+    mv -- "$SAVE_OLD_DESTINATION" "$SAVE_DESTINATION" || restored=0
+  elif (( SAVE_NEW_INSTALLED == 1 )); then
+    remove_path "$SAVE_DESTINATION" || restored=0
+  fi
+  if [[ -n "$SAVE_STAGE" ]]; then
+    rm -rf -- "$SAVE_STAGE" || restored=0
+  fi
+
+  if (( restored == 0 )); then
+    printf '错误: 保存账号的自动恢复不完整，请检查: %s\n' "$SAVE_DESTINATION" >&2
+  fi
+}
+
+cleanup_on_exit() {
+  local status=$?
+  local restored=1
+  set +e
+
+  cleanup_save_state
+
+  if (( SWITCH_MUTATION_STARTED == 1 )); then
+    if restore_live_state; then
+      restore_current_marker || restored=0
+      if (( SWITCH_CONFIG_EXISTED == 0 )); then
+        rmdir -- "$CONFIG_DIR" 2>/dev/null || true
+      fi
+    else
+      restored=0
+    fi
+    if (( restored == 0 )); then
+      SWITCH_KEEP_BACKUP=1
+      printf '错误: 切换失败且自动恢复不完整，备份保留在: %s\n' "$SWITCH_BACKUP_DIR" >&2
+    fi
+  fi
+
+  cleanup_switch_files
+  release_lock
+  exit "$status"
+}
+
+trap cleanup_on_exit EXIT
+trap 'exit 130' HUP INT TERM
+
+switch_profile() {
+  local name="$1"
+  local active=""
+  local keep_lock="${2:-0}"
+
+  require_account_name "$name"
+  require_profile "$name"
+  assert_agy_stopped
+  acquire_lock
+  assert_agy_stopped
+
+  if active="$(read_current_name 2>/dev/null)"; then
+    profile_exists "$active" || die "当前账号快照不存在: $active"
+  fi
+
+  # Refresh the active profile before switching so an OAuth refresh is not lost.
+  if [[ -n "$active" ]]; then
+    save_profile "$active"
+  fi
+
+  if [[ "$active" == "$name" ]]; then
+    if [[ "$keep_lock" != 1 ]]; then
+      release_lock
+    fi
+    printf '账号已经是当前账号: %s\n' "$name"
+    return 0
+  fi
+
+  if path_exists "$CONFIG_DIR"; then
+    SWITCH_CONFIG_EXISTED=1
+  else
+    SWITCH_CONFIG_EXISTED=0
+  fi
+  ensure_config_dir
+  capture_current_marker
+  SWITCH_BACKUP_DIR="$(mktemp -d -- "$STORE_DIR/.live-backup.XXXXXX")" || die "无法创建恢复备份目录"
+  chmod 700 -- "$SWITCH_BACKUP_DIR" || die "无法设置恢复备份目录权限"
+  copy_private_items "$CONFIG_DIR" "$SWITCH_BACKUP_DIR" || die "无法创建当前账号恢复备份"
+  SWITCH_STAGE_DIR="$(stage_profile "$name")"
+
+  SWITCH_MUTATION_STARTED=1
+  local item
+  for item in "${PRIVATE_ITEMS[@]}"; do
+    remove_path "$CONFIG_DIR/$item" || die "无法清理旧账号文件: $item"
+    if path_exists "$SWITCH_STAGE_DIR/$item"; then
+      copy_item "$SWITCH_STAGE_DIR/$item" "$CONFIG_DIR/$item" || die "无法写入账号文件: $item"
+    fi
+  done
+  write_current_name "$name"
+
+  SWITCH_MUTATION_STARTED=0
+  cleanup_switch_files
+  if [[ "$keep_lock" != 1 ]]; then
+    release_lock
+  fi
+  printf '已切换到账号: %s\n' "$name"
+}
+
+save_command() {
+  local name="$1"
+  require_account_name "$name"
+  assert_agy_stopped
+  acquire_lock
+  assert_agy_stopped
+  save_profile "$name"
+  write_current_name "$name"
+  release_lock
+  printf '已保存并设为当前账号: %s\n' "$name"
+}
+
+current_command() {
+  local current
+  if current="$(read_current_name 2>/dev/null)"; then
+    printf '当前账号: %s\n' "$current"
+  else
+    printf '当前账号未初始化\n' >&2
+    return 1
+  fi
+}
+
+list_command() {
+  local active=""
+  local profile name
+  local -a names=()
+
+  if [[ -f "$CURRENT_FILE" ]]; then
+    active="$(read_current_name)"
+  fi
+
+  shopt -s nullglob
+  for profile in "$STORE_DIR"/*; do
+    [[ -d "$profile" && ! -L "$profile" ]] || continue
+    [[ -f "$profile/antigravity-oauth-token" && -s "$profile/antigravity-oauth-token" ]] || continue
+    name="${profile##*/}"
+    [[ "$name" == .* ]] && continue
+    names+=("$name")
+  done
+  shopt -u nullglob
+
+  if ((${#names[@]} == 0)); then
+    printf '暂无已保存账号\n'
+    printf '先保存当前账号：agys save <账号名>\n'
+    return 0
+  fi
+
+  printf '可切换账号：\n'
+  printf '%s\n' "${names[@]}" | LC_ALL=C sort | while IFS= read -r name; do
+    if [[ "$name" == "$active" ]]; then
+      printf '* %s（当前）\n' "$name"
+    else
+      printf '  %s\n' "$name"
+    fi
+  done
+  printf '切换账号：agys <账号名>\n'
+}
+
+run_command() {
+  local name="$1"
+  shift
+  [[ "${1:-}" == "--" ]] && shift
+
+  local command_path="$AGY_COMMAND"
+  if [[ "$command_path" != */* ]]; then
+    command_path="$(command -v "$command_path" || true)"
+  fi
+  [[ -n "$command_path" && -x "$command_path" ]] || die "找不到 agy 可执行文件: $AGY_COMMAND"
+
+  # Keep the lock fd open through exec so another switch cannot land between
+  # loading the profile and starting the agy process.
+  switch_profile "$name" 1
+
+  printf '正在启动 agy，账号: %s\n' "$name"
+  exec env "GEMINI_FORCE_FILE_STORAGE=${GEMINI_FORCE_FILE_STORAGE:-true}" "$command_path" "$@"
+}
+
+main() {
+  local command="${1:-help}"
+  shift || true
+
+  case "$command" in
+    save)
+      [[ $# -eq 1 ]] || die "save 需要一个账号名"
+      save_command "$1"
+      ;;
+    switch)
+      [[ $# -eq 1 ]] || die "switch 需要一个账号名"
+      switch_profile "$1"
+      ;;
+    current)
+      [[ $# -eq 0 ]] || die "current 不接受参数"
+      current_command
+      ;;
+    list)
+      [[ $# -eq 0 ]] || die "list 不接受参数"
+      list_command
+      ;;
+    killall)
+      [[ $# -eq 0 ]] || die "killall 不接受参数"
+      killall_command
+      ;;
+    run)
+      [[ $# -ge 1 ]] || die "run 需要一个账号名"
+      run_command "$@"
+      ;;
+    help|-h|--help)
+      [[ $# -eq 0 ]] || die "help 不接受参数"
+      usage
+      ;;
+    *)
+      if [[ $# -eq 0 ]]; then
+        switch_profile "$command"
+      else
+        usage >&2
+        exit 2
+      fi
+      ;;
+  esac
+}
+
+main "$@"
