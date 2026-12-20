@@ -11,6 +11,8 @@ readonly CURRENT_FILE="$STORE_DIR/.current"
 readonly LOCK_FILE="$STORE_DIR/.lock"
 readonly AGY_COMMAND="${AGY_COMMAND:-agy}"
 readonly AGY_KILL_COMMAND="${AGY_KILL_COMMAND:-kill}"
+readonly CREDENTIAL_SCOPE_LIVE="${XDG_CONFIG_HOME:-$HOME/.config}/antigravity/credential-user-scope"
+readonly CREDENTIAL_SCOPE_ITEM="credential-user-scope"
 
 # These are the account-specific files used by the Linux agy installation.
 # Shared history/skills directories are deliberately not listed here.
@@ -25,6 +27,14 @@ readonly -a PRIVATE_ITEMS=(
   antigravity_state.pbtxt
   jetski_state.pbtxt
   antigravity-oauth-token
+  antigravity-oauth-token-unified
+  antigravity-oauth-token-unified-session
+)
+
+# Legacy sign-in stores one file; unified sign-in (agy >= 1.6) stores another.
+readonly -a OAUTH_TOKEN_ITEMS=(
+  antigravity-oauth-token
+  antigravity-oauth-token-unified
 )
 
 LOCK_FD=""
@@ -96,13 +106,25 @@ profile_exists() {
   [[ -d "$path" && ! -L "$path" ]]
 }
 
+has_oauth_token() {
+  local dir="$1"
+  local item
+
+  for item in "${OAUTH_TOKEN_ITEMS[@]}"; do
+    if [[ -f "$dir/$item" && -s "$dir/$item" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 require_profile() {
   local name="$1"
   local path
 
   profile_exists "$name" || die "账号不存在: $name"
   path="$(profile_path "$name")"
-  [[ -f "$path/antigravity-oauth-token" && -s "$path/antigravity-oauth-token" ]] ||
+  has_oauth_token "$path" ||
     die "账号快照缺少 OAuth token: $name"
 }
 
@@ -246,10 +268,13 @@ copy_private_items() {
 
 secure_profile_permissions() {
   local profile="$1"
+  local item
   chmod 700 -- "$profile" || return 1
-  if [[ -f "$profile/antigravity-oauth-token" ]]; then
-    chmod 600 -- "$profile/antigravity-oauth-token" || return 1
-  fi
+  for item in "${OAUTH_TOKEN_ITEMS[@]}" "$CREDENTIAL_SCOPE_ITEM"; do
+    if [[ -f "$profile/$item" ]]; then
+      chmod 600 -- "$profile/$item" || return 1
+    fi
+  done
 }
 
 save_profile() {
@@ -258,7 +283,7 @@ save_profile() {
 
   require_account_name "$name"
   [[ -d "$CONFIG_DIR" ]] || die "agy 配置目录不存在，请先初始化并登录: $CONFIG_DIR"
-  [[ -f "$CONFIG_DIR/antigravity-oauth-token" && -s "$CONFIG_DIR/antigravity-oauth-token" ]] ||
+  has_oauth_token "$CONFIG_DIR" ||
     die "当前 agy 配置缺少 OAuth token，请先完成登录并设置 GEMINI_FORCE_FILE_STORAGE=true"
   ensure_store
 
@@ -276,7 +301,8 @@ save_profile() {
   SAVE_NEW_INSTALLED=0
   chmod 700 -- "$stage" || { rm -rf -- "$stage"; die "无法设置保存临时目录权限"; }
 
-  if ! copy_private_items "$CONFIG_DIR" "$stage"; then
+  if ! copy_private_items "$CONFIG_DIR" "$stage" ||
+     ! copy_item "$CREDENTIAL_SCOPE_LIVE" "$stage/$CREDENTIAL_SCOPE_ITEM"; then
     rm -rf -- "$stage"
     SAVE_ACTIVE=0
     SAVE_STAGE=""
@@ -355,7 +381,8 @@ stage_profile() {
   source="$(profile_path "$name")"
   stage="$(mktemp -d -- "$STORE_DIR/.${name}.switch.XXXXXX")" || die "无法创建切换临时目录"
   chmod 700 -- "$stage" || { rm -rf -- "$stage"; die "无法设置切换临时目录权限"; }
-  if ! copy_private_items "$source" "$stage"; then
+  if ! copy_private_items "$source" "$stage" ||
+     ! copy_item "$source/$CREDENTIAL_SCOPE_ITEM" "$stage/$CREDENTIAL_SCOPE_ITEM"; then
     rm -rf -- "$stage"
     die "无法读取账号快照: $name"
   fi
@@ -390,6 +417,11 @@ restore_live_state() {
       copy_item "$SWITCH_BACKUP_DIR/$item" "$CONFIG_DIR/$item" || return 1
     fi
   done
+  remove_path "$CREDENTIAL_SCOPE_LIVE" || return 1
+  if path_exists "$SWITCH_BACKUP_DIR/$CREDENTIAL_SCOPE_ITEM"; then
+    mkdir -p -- "$(dirname -- "$CREDENTIAL_SCOPE_LIVE")" || return 1
+    copy_item "$SWITCH_BACKUP_DIR/$CREDENTIAL_SCOPE_ITEM" "$CREDENTIAL_SCOPE_LIVE" || return 1
+  fi
 }
 
 cleanup_switch_files() {
@@ -491,6 +523,7 @@ switch_profile() {
   SWITCH_BACKUP_DIR="$(mktemp -d -- "$STORE_DIR/.live-backup.XXXXXX")" || die "无法创建恢复备份目录"
   chmod 700 -- "$SWITCH_BACKUP_DIR" || die "无法设置恢复备份目录权限"
   copy_private_items "$CONFIG_DIR" "$SWITCH_BACKUP_DIR" || die "无法创建当前账号恢复备份"
+  copy_item "$CREDENTIAL_SCOPE_LIVE" "$SWITCH_BACKUP_DIR/$CREDENTIAL_SCOPE_ITEM" || die "无法创建当前账号恢复备份"
   SWITCH_STAGE_DIR="$(stage_profile "$name")"
 
   SWITCH_MUTATION_STARTED=1
@@ -501,6 +534,11 @@ switch_profile() {
       copy_item "$SWITCH_STAGE_DIR/$item" "$CONFIG_DIR/$item" || die "无法写入账号文件: $item"
     fi
   done
+  remove_path "$CREDENTIAL_SCOPE_LIVE" || die "无法清理旧账号文件: $CREDENTIAL_SCOPE_ITEM"
+  if path_exists "$SWITCH_STAGE_DIR/$CREDENTIAL_SCOPE_ITEM"; then
+    mkdir -p -- "$(dirname -- "$CREDENTIAL_SCOPE_LIVE")" || die "无法创建凭据作用域目录"
+    copy_item "$SWITCH_STAGE_DIR/$CREDENTIAL_SCOPE_ITEM" "$CREDENTIAL_SCOPE_LIVE" || die "无法写入账号文件: $CREDENTIAL_SCOPE_ITEM"
+  fi
   write_current_name "$name"
 
   SWITCH_MUTATION_STARTED=0
@@ -545,7 +583,7 @@ list_command() {
   shopt -s nullglob
   for profile in "$STORE_DIR"/*; do
     [[ -d "$profile" && ! -L "$profile" ]] || continue
-    [[ -f "$profile/antigravity-oauth-token" && -s "$profile/antigravity-oauth-token" ]] || continue
+    has_oauth_token "$profile" || continue
     name="${profile##*/}"
     [[ "$name" == .* ]] && continue
     names+=("$name")

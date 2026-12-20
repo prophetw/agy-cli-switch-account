@@ -41,7 +41,7 @@ agys run b               # 切换后启动 agy
 
 如果切换时检测到 agy 进程，命令会提示先执行 `agys killall`。`killall` 会先发送正常终止信号，等待后仍未退出的进程再发送强制终止信号。
 
-账号快照包含 `antigravity-oauth-token`、`installation_id`、`settings.json`、`updater` 等私有项。OAuth token 以文件形式保存在本机，工具只设置目录 `0700` 和 token `0600`，不提供加密存储。
+账号快照包含 `antigravity-oauth-token`（旧版登录）或 `antigravity-oauth-token-unified` / `antigravity-oauth-token-unified-session`（agy 1.6+ 统一登录）、`~/.config/antigravity/credential-user-scope`、`installation_id`、`settings.json`、`updater` 等私有项。OAuth token 以文件形式保存在本机，工具只设置目录 `0700` 和 token `0600`，不提供加密存储。
 
 ## 测试
 

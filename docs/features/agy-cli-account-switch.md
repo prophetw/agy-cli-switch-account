@@ -64,7 +64,9 @@ live 私有文件 → .save 临时目录 → 原子替换 ~/.agy-accounts/<name>
 - `STORE_DIR`：默认 `~/.agy-accounts/`，可由 `AGY_ACCOUNTS_DIR` 覆盖。
 - `.current`：只保存一个账号名，使用临时文件加 `mv` 更新。
 - `.lock`：由 Linux `flock` 持有的跨进程锁。
-- `PRIVATE_ITEMS`：`installation_id`、`user_settings.pb`、`mcp_config.json`、`settings.json`、`settings.local.json`、`cli.log`、`updater`、`antigravity_state.pbtxt`、`jetski_state.pbtxt`、`antigravity-oauth-token`。
+- `PRIVATE_ITEMS`：`installation_id`、`user_settings.pb`、`mcp_config.json`、`settings.json`、`settings.local.json`、`cli.log`、`updater`、`antigravity_state.pbtxt`、`jetski_state.pbtxt`、`antigravity-oauth-token`、`antigravity-oauth-token-unified`、`antigravity-oauth-token-unified-session`。
+- 凭据作用域文件：`${XDG_CONFIG_HOME:-~/.config}/antigravity/credential-user-scope`，也随账号快照保存和切换。
+- OAuth token 校验接受旧版 `antigravity-oauth-token` 或新版统一登录（agy 1.6+）的 `antigravity-oauth-token-unified`，任一文件非空即视为已登录。快照目录中同时保存 `credential-user-scope`。
 
 不在 `PRIVATE_ITEMS` 中的文件不会被 profile 复制或清理；这保证共享 history/skills/hooks 不因切换而丢失。
 
@@ -74,7 +76,7 @@ live 私有文件 → .save 临时目录 → 原子替换 ~/.agy-accounts/<name>
 - Linux 用户态命令：`ps`、`flock`、`mktemp`、`cp`、`mv`、`rm`、`chmod`、`sort`。
 - `agys` 启动转发依赖 `readlink`；`killall` 依赖 `kill` 和 `sleep`。
 - `agy` CLI：仅由 `run` 子命令启动；默认从 PATH 查找，也可用 `AGY_COMMAND` 指定。
-- Linux 下建议设置 `GEMINI_FORCE_FILE_STORAGE=true`，使 OAuth token 使用 `antigravity-oauth-token` 文件存储。
+- Linux 下建议设置 `GEMINI_FORCE_FILE_STORAGE=true`，使 OAuth token 使用文件存储；旧版登录写入 `antigravity-oauth-token`，统一登录（agy 1.6+）写入 `antigravity-oauth-token-unified`。
 
 ## 异常路径
 
@@ -96,9 +98,14 @@ live 私有文件 → .save 临时目录 → 原子替换 ~/.agy-accounts/<name>
 bash tests/test_agyswitch.sh
 ```
 
-集成测试使用临时 `HOME` 和伪造的 `ps`/`agy`/`kill`，覆盖：首次保存、`agys` 短命令入口、账号列表和切换提示、私有文件切换、旧私有目录清理、共享会话保留、切换前自动刷新当前快照、运行中 agy 拒绝、`killall`、`run` 的参数与文件存储环境变量、路径穿越拒绝。
+集成测试使用临时 `HOME` 和伪造的 `ps`/`agy`/`kill`，覆盖：首次保存、`agys` 短命令入口、账号列表和切换提示、私有文件切换、旧私有目录清理、共享会话保留、切换前自动刷新当前快照、运行中 agy 拒绝、`killall`、`run` 的参数与文件存储环境变量、路径穿越拒绝、新旧 OAuth token 格式与凭据作用域切换。
 
 ## 变更记录
+
+### 2026-12-20
+
+- 支持 agy 1.6+ 统一登录的 `antigravity-oauth-token-unified` 与 `antigravity-oauth-token-unified-session`，可识别、保存和清理新旧两种 token 文件。
+- 将账号相关的 `${XDG_CONFIG_HOME:-~/.config}/antigravity/credential-user-scope` 纳入快照与切换，避免切换后残留上一个账号的凭据作用域。
 
 ### 2026-09-10
 

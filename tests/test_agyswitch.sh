@@ -188,4 +188,43 @@ if invalid_token_output="$(run_agys switch bad 2>&1)"; then
 fi
 assert_contains "$invalid_token_output" '缺少 OAuth token'
 
+# agy >= 1.6 unified sign-in stores its token in antigravity-oauth-token-unified,
+# alongside a session flag and a per-user credential scope outside CONFIG_DIR.
+rm -f -- "$CONFIG_DIR/antigravity-oauth-token"
+printf 'unified-token' > "$CONFIG_DIR/antigravity-oauth-token-unified"
+: > "$CONFIG_DIR/antigravity-oauth-token-unified-session"
+mkdir -p -- "$TEST_HOME/.config/antigravity"
+printf 'scope-unified' > "$TEST_HOME/.config/antigravity/credential-user-scope"
+
+run_agys save unified >/dev/null
+assert_file_content "$PROFILE_DIR/unified/antigravity-oauth-token-unified" 'unified-token'
+[[ -f "$PROFILE_DIR/unified/antigravity-oauth-token-unified-session" ]] || fail 'unified session flag was not saved'
+assert_file_content "$PROFILE_DIR/unified/credential-user-scope" 'scope-unified'
+assert_contains "$(run_agys list)" '* unified'
+
+printf 'unified-token-refreshed' > "$CONFIG_DIR/antigravity-oauth-token-unified"
+printf 'scope-unified-refreshed' > "$TEST_HOME/.config/antigravity/credential-user-scope"
+
+run_agys personal >/dev/null
+assert_file_content "$PROFILE_DIR/unified/antigravity-oauth-token-unified" 'unified-token-refreshed'
+assert_file_content "$PROFILE_DIR/unified/credential-user-scope" 'scope-unified-refreshed'
+assert_file_content "$CONFIG_DIR/antigravity-oauth-token" 'token-a-refreshed'
+[[ ! -e "$CONFIG_DIR/antigravity-oauth-token-unified" ]] || fail 'switching to a legacy account left the unified token behind'
+[[ ! -e "$CONFIG_DIR/antigravity-oauth-token-unified-session" ]] || fail 'switching to a legacy account left the unified session flag behind'
+[[ ! -e "$TEST_HOME/.config/antigravity/credential-user-scope" ]] || fail 'switching to a legacy account left the credential scope behind'
+
+run_agys unified >/dev/null
+assert_file_content "$CONFIG_DIR/antigravity-oauth-token-unified" 'unified-token-refreshed'
+[[ ! -e "$CONFIG_DIR/antigravity-oauth-token" ]] || fail 'switching to a unified account left the legacy token behind'
+[[ -f "$CONFIG_DIR/antigravity-oauth-token-unified-session" ]] || fail 'unified session flag was not restored'
+assert_file_content "$TEST_HOME/.config/antigravity/credential-user-scope" 'scope-unified-refreshed'
+
+rm -f -- "$CONFIG_DIR/antigravity-oauth-token" "$CONFIG_DIR/antigravity-oauth-token-unified" \
+  "$CONFIG_DIR/antigravity-oauth-token-unified-session"
+: > "$CONFIG_DIR/antigravity-oauth-token-unified"
+if empty_unified_output="$(run_agys save empty-unified 2>&1)"; then
+  fail 'save succeeded with an empty unified OAuth token'
+fi
+assert_contains "$empty_unified_output" '缺少 OAuth token'
+
 printf 'PASS: agyswitch integration tests\n'
